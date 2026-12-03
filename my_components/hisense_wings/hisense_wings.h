@@ -185,6 +185,32 @@ class HisenseWings : public Component,
   // nibble. Returns false when we have never decoded a state frame.
   bool ac_running_() const;
 
+  // ---- Hold-and-confirm (anti-flicker) ----
+  // After a command we keep showing the requested value and ignore state
+  // frames that still carry the old one, until the AC reports the new value
+  // (confirmed) or the hold times out. On timeout the command is re-sent once;
+  // if the AC still disagrees, its real value is shown. This stops Home
+  // Assistant flipping old -> new -> old -> new while the AC catches up.
+  struct Hold {
+    bool active {false};
+    uint32_t until {0};
+    uint8_t retries {0};
+  };
+  void start_hold_(Hold &h, uint32_t ms) {
+    h.active = true;
+    h.until = millis() + ms;
+    h.retries = 0;
+  }
+  // true  = show the AC's reported value (no hold / confirmed / gave up)
+  // false = keep showing the requested value
+  bool resolve_hold_(Hold &h, bool ac_matches, uint16_t mask_bit, const char *what);
+
+  // Fan speed as one small code: 0 auto, 1 low, 2 low-medium, 3 medium,
+  // 4 medium-high, 5 high (the AC has 5 speeds + auto).
+  static uint8_t fan_code_from_state_byte_(uint8_t b);
+  uint8_t current_fan_code_() const;
+  void apply_fan_code_(uint8_t code);
+
   // ---- UART flow control (RS-485 DE/RE pin) ----
   void flow_tx_() { if (flow_control_pin_ != nullptr) flow_control_pin_->digital_write(true); }
   void flow_rx_() { if (flow_control_pin_ != nullptr) flow_control_pin_->digital_write(false); }
@@ -251,6 +277,24 @@ class HisenseWings : public Component,
   bool dirty_ {false};
   uint32_t last_poll_ms_ {0};
   uint32_t last_send_ms_ {0};
+  // After a power-on frame, wait before sending the next command so the AC
+  // has woken up and actually accepts it (e.g. the remembered temperature).
+  uint32_t send_block_until_ {0};
+
+  // What was last requested from Home Assistant (sent from these, not from the
+  // displayed values, so a stale state frame can never change what we send).
+  climate::ClimateMode want_mode_ {climate::CLIMATE_MODE_OFF};
+  float want_temp_ {24.0f};
+  uint8_t want_fan_ {0};
+  climate::ClimateSwingMode want_swing_ {climate::CLIMATE_SWING_OFF};
+  Hold hold_mode_ {}, hold_temp_ {}, hold_fan_ {}, hold_swing_ {};
+
+  // The temperature to use when switching on (the "remembered" setpoint).
+  // Updated from every user command and from the AC itself while it runs
+  // (so IR-remote changes count too), never from the bogus 23 °C the AC
+  // reports right after a Wi-Fi power-on.
+  float user_target_ {0.0f};
+  bool have_user_target_ {false};
 
 
   // Hardware config

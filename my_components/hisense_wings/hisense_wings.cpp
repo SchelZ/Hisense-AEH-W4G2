@@ -20,6 +20,12 @@ static constexpr uint8_t H1 = 0xF4, H2 = 0xF5, F1 = 0xF4, F2 = 0xFB;
 static constexpr uint32_t POLL_INTERVAL_MS = 8000;
 static constexpr uint32_t SEND_COOLDOWN_MS = 300;
 
+// Hold-and-confirm timings (see Hold in hisense_wings.h).
+static constexpr uint32_t HOLD_MS           = 8000;   // normal command
+static constexpr uint32_t HOLD_POWER_ON_MS  = 20000;  // switching on: the AC can bounce on/off for ~11 s
+static constexpr uint32_t HOLD_RETRY_MS     = 8000;   // after the one automatic re-send
+static constexpr uint32_t POWER_ON_SETTLE_MS = 2500;  // pause after a power-on frame before the next command
+
 // Fan speeds. LOW / MEDIUM / HIGH / AUTO use ESPHome's built-in enum, which
 // Home Assistant renders as exactly "Low" / "Medium" / "High" / "Auto". Only
 // the two in-between speeds have no built-in enum, so they are exposed as
@@ -204,7 +210,8 @@ void HisenseWings::loop() {
   // send_command_frame_() sets ONE field and clears its mask bit.
   // We throttle by SEND_COOLDOWN_MS so successive beeps don't overlap.
 
-  if (pending_.mask != 0 && (now - last_send_ms_) > SEND_COOLDOWN_MS) {
+  const bool send_blocked = static_cast<int32_t>(now - send_block_until_) < 0;
+  if (pending_.mask != 0 && (now - last_send_ms_) > SEND_COOLDOWN_MS && !send_blocked) {
     send_command_frame_();
     last_send_ms_ = now;
     if (pending_.mask == 0) dirty_ = false;
@@ -316,67 +323,126 @@ bool HisenseWings::ac_running_() const {
 
 //  Publish decoded state to ESPHome climate entity + sensors
 
+//  Hold-and-confirm helpers
+
+bool HisenseWings::resolve_hold_(Hold &h, bool ac_matches, uint16_t mask_bit, const char *what) {
+  if (!h.active) return true;                       // nothing pending: AC is the truth
+  if (ac_matches) {                                 // AC applied our command
+    h.active = false;
+    ESP_LOGD(TAG, "%s confirmed by the AC", what);
+    return true;
+  }
+  const uint32_t now = millis();
+  if (static_cast<int32_t>(now - h.until) < 0) return false;  // still catching up: keep the request
+  if (h.retries == 0) {                             // timed out: re-send once
+    h.retries = 1;
+    h.until = now + HOLD_RETRY_MS;
+    pending_.mask |= mask_bit;
+    if (mask_bit == M_MODE)
+      mode_from_off_ = (want_mode_ != climate::CLIMATE_MODE_OFF) && !ac_running_();
+    dirty_ = true;
+    ESP_LOGW(TAG, "%s not confirmed by the AC, re-sending once", what);
+    return false;
+  }
+  h.active = false;                                 // gave up: show what the AC really does
+  ESP_LOGW(TAG, "%s was not applied by the AC; showing its real value", what);
+  return true;
+}
+
+uint8_t HisenseWings::fan_code_from_state_byte_(uint8_t b) {
+  switch (b) {
+    case 0x0A: return 1;  // low
+    case 0x0C: return 2;  // low-medium
+    case 0x0E: return 3;  // medium
+    case 0x10: return 4;  // medium-high
+    case 0x12: return 5;  // high
+    default:   return 0;  // auto (0x01), QUIET-only ultra-low (0x02), unknown
+  }
+}
+
+uint8_t HisenseWings::current_fan_code_() const {
+  const StringRef cfm = this->get_custom_fan_mode();
+  if (!cfm.empty()) {
+    if (cfm == FAN_MLOW_STR) return 2;
+    if (cfm == FAN_MHIGH_STR) return 4;
+    return 0;
+  }
+  if (this->fan_mode.has_value()) {
+    switch (*this->fan_mode) {
+      case climate::CLIMATE_FAN_LOW:    return 1;
+      case climate::CLIMATE_FAN_MEDIUM: return 3;
+      case climate::CLIMATE_FAN_HIGH:   return 5;
+      default:                          return 0;
+    }
+  }
+  return 0;
+}
+
+void HisenseWings::apply_fan_code_(uint8_t code) {
+  // LOW/MEDIUM/HIGH/AUTO are built-in; the two in-between speeds are custom.
+  // set_custom_fan_mode_() resets fan_mode internally; for a built-in mode we
+  // clear the custom slot and set fan_mode. Exactly one is active at a time.
+  switch (code) {
+    case 1: this->clear_custom_fan_mode_(); this->fan_mode = climate::CLIMATE_FAN_LOW;    break;
+    case 2: this->set_custom_fan_mode_(FAN_MLOW_STR);                                     break;
+    case 3: this->clear_custom_fan_mode_(); this->fan_mode = climate::CLIMATE_FAN_MEDIUM; break;
+    case 4: this->set_custom_fan_mode_(FAN_MHIGH_STR);                                    break;
+    case 5: this->clear_custom_fan_mode_(); this->fan_mode = climate::CLIMATE_FAN_HIGH;   break;
+    default: this->clear_custom_fan_mode_(); this->fan_mode = climate::CLIMATE_FAN_AUTO;  break;
+  }
+}
+
 void HisenseWings::publish_from_status_() {
   const uint8_t *s = reinterpret_cast<const uint8_t *>(&status_);
 
+  // ---- Decode what the AC reports ----
   // Mode (byte 18)
   const uint8_t m18 = s[18];
   const bool running = (m18 & STATE_MODE_RUNNING_BIT) != 0;
   const uint8_t mode_nibble = (m18 & STATE_MODE_UPPER_MASK) >> 4;
-
-  if (!running) {
-    this->mode = climate::CLIMATE_MODE_OFF;
-  } else {
+  climate::ClimateMode ac_mode = climate::CLIMATE_MODE_OFF;
+  if (running) {
     switch (mode_nibble) {
-      case 0: this->mode = climate::CLIMATE_MODE_FAN_ONLY;  break;
-      case 1: this->mode = climate::CLIMATE_MODE_HEAT;      break;
-      case 2: this->mode = climate::CLIMATE_MODE_COOL;      break;
-      case 3: this->mode = climate::CLIMATE_MODE_DRY;       break;
-      case 4: this->mode = climate::CLIMATE_MODE_AUTO; break;  // AUTO
-      case 7: this->mode = climate::CLIMATE_MODE_AUTO; break;  // AUTO cool-sub
-      default: this->mode = climate::CLIMATE_MODE_OFF;      break;
+      case 0: ac_mode = climate::CLIMATE_MODE_FAN_ONLY; break;
+      case 1: ac_mode = climate::CLIMATE_MODE_HEAT;     break;
+      case 2: ac_mode = climate::CLIMATE_MODE_COOL;     break;
+      case 3: ac_mode = climate::CLIMATE_MODE_DRY;      break;
+      case 4: ac_mode = climate::CLIMATE_MODE_AUTO;     break;  // AUTO
+      case 7: ac_mode = climate::CLIMATE_MODE_AUTO;     break;  // AUTO cool-sub
+      default: ac_mode = climate::CLIMATE_MODE_OFF;     break;
     }
   }
-
   // Target temp (byte 19) and current temp (byte 20) both raw degC
-  this->target_temperature = static_cast<float>(s[19]);
-  this->current_temperature = static_cast<float>(s[20]);
-
+  const float ac_target = static_cast<float>(s[19]);
   // Fan speed (byte 16, even values in state frames)
-  // LOW/MEDIUM/HIGH/AUTO are built-in; the two in-between speeds are custom.
-  // set_custom_fan_mode_() resets fan_mode internally; for a built-in mode we
-  // clear the custom slot and set fan_mode. Exactly one is active at a time.
-  switch (s[16]) {
-    case 0x01:
-      this->clear_custom_fan_mode_(); this->fan_mode = climate::CLIMATE_FAN_AUTO;
-      break;
-    case 0x0A:
-      this->clear_custom_fan_mode_(); this->fan_mode = climate::CLIMATE_FAN_LOW;
-      break;
-    case 0x0C: this->set_custom_fan_mode_(FAN_MLOW_STR);  break;
-    case 0x0E:
-      this->clear_custom_fan_mode_(); this->fan_mode = climate::CLIMATE_FAN_MEDIUM;
-      break;
-    case 0x10: this->set_custom_fan_mode_(FAN_MHIGH_STR); break;
-    case 0x12:
-      this->clear_custom_fan_mode_(); this->fan_mode = climate::CLIMATE_FAN_HIGH;
-      break;
-    default:
-      // Includes the QUIET-only ultra-low value (0x02) and any unknown byte.
-      this->clear_custom_fan_mode_(); this->fan_mode = climate::CLIMATE_FAN_AUTO;
-      break;
-  }
-
-  // Swing
-  // Both axes are in byte 35: 0x80 = vertical, 0x40 = horizontal. With the
-  // full-state commands above, a selection drives both axes, so the readback
-  // and the user's choice stay consistent.
+  const uint8_t ac_fan = fan_code_from_state_byte_(s[16]);
+  // Swing: both axes in byte 35: 0x80 = vertical, 0x40 = horizontal.
   const bool v_sw = (s[35] & STATE_FEAT_V_SWING) != 0;
   const bool h_sw = (s[35] & STATE_FEAT_H_SWING) != 0;
-  if (v_sw && h_sw)  this->swing_mode = climate::CLIMATE_SWING_BOTH;
-  else if (v_sw)     this->swing_mode = climate::CLIMATE_SWING_VERTICAL;
-  else if (h_sw)     this->swing_mode = climate::CLIMATE_SWING_HORIZONTAL;
-  else               this->swing_mode = climate::CLIMATE_SWING_OFF;
+  climate::ClimateSwingMode ac_swing = climate::CLIMATE_SWING_OFF;
+  if (v_sw && h_sw)  ac_swing = climate::CLIMATE_SWING_BOTH;
+  else if (v_sw)     ac_swing = climate::CLIMATE_SWING_VERTICAL;
+  else if (h_sw)     ac_swing = climate::CLIMATE_SWING_HORIZONTAL;
+
+  // ---- Show either the AC's value or, while a command is still being
+  //      confirmed, the requested one (no old -> new -> old flicker) ----
+  this->mode = resolve_hold_(hold_mode_, ac_mode == want_mode_, M_MODE, "mode") ? ac_mode : want_mode_;
+
+  const bool temp_from_ac = resolve_hold_(hold_temp_, static_cast<int>(ac_target) == static_cast<int>(want_temp_),
+                                          M_TEMP, "target temperature");
+  this->target_temperature = temp_from_ac ? ac_target : want_temp_;
+  // Remember the setpoint for the next power-on, but only from a running AC
+  // with nothing pending (so never the bogus 23 °C after a Wi-Fi power-on).
+  if (temp_from_ac && running && !hold_mode_.active && ac_target >= 16 && ac_target <= 32) {
+    user_target_ = ac_target;
+    have_user_target_ = true;
+  }
+
+  apply_fan_code_(resolve_hold_(hold_fan_, ac_fan == want_fan_, M_FAN, "fan speed") ? ac_fan : want_fan_);
+  this->swing_mode = resolve_hold_(hold_swing_, ac_swing == want_swing_, M_SWING, "swing") ? ac_swing : want_swing_;
+
+  // Room temperature is always the AC's reading.
+  this->current_temperature = static_cast<float>(s[20]);
 
   this->publish_state();
 
@@ -393,24 +459,44 @@ void HisenseWings::publish_from_status_() {
 //  Climate control: user changed something in the frontend
 
 void HisenseWings::control(const climate::ClimateCall &call) {
+  bool powering_on = false;
   if (call.get_mode().has_value()) {
     // Remember whether this change starts from OFF so the command frame can
     // carry the power-on nibble when waking the AC up.
     mode_from_off_ = (this->mode == climate::CLIMATE_MODE_OFF) && !ac_running_();
-    this->mode = *call.get_mode();
+    want_mode_ = *call.get_mode();
+    this->mode = want_mode_;
+    powering_on = mode_from_off_ && want_mode_ != climate::CLIMATE_MODE_OFF;
     pending_.mask |= M_MODE;
+    start_hold_(hold_mode_, powering_on ? HOLD_POWER_ON_MS : HOLD_MS);
     dirty_ = true;
   }
   if (call.get_target_temperature().has_value()) {
-    this->target_temperature = *call.get_target_temperature();
+    float t = roundf(*call.get_target_temperature());
+    if (t < 16) t = 16;
+    if (t > 32) t = 32;
+    want_temp_ = t;
+    user_target_ = t;
+    have_user_target_ = true;
+    this->target_temperature = t;
     pending_.mask |= M_TEMP;
+    start_hold_(hold_temp_, powering_on ? HOLD_POWER_ON_MS : HOLD_MS);
     dirty_ = true;
+  } else if (powering_on && want_mode_ != climate::CLIMATE_MODE_FAN_ONLY) {
+    // Switching on: the AC wakes up at its own default (23 °C), so also send
+    // the remembered setpoint (sent after the power-on frame, see loop()).
+    want_temp_ = have_user_target_ ? user_target_ : this->target_temperature;
+    this->target_temperature = want_temp_;
+    pending_.mask |= M_TEMP;
+    start_hold_(hold_temp_, HOLD_POWER_ON_MS);
   }
   if (call.get_fan_mode().has_value()) {
     // Built-in fan mode (AUTO / LOW / MEDIUM / HIGH).
     this->clear_custom_fan_mode_();
     this->fan_mode = *call.get_fan_mode();
+    want_fan_ = current_fan_code_();
     pending_.mask |= M_FAN;
+    start_hold_(hold_fan_, HOLD_MS);
     dirty_ = true;
   }
   const StringRef custom_fan = call.get_custom_fan_mode();
@@ -419,12 +505,16 @@ void HisenseWings::control(const climate::ClimateCall &call) {
     // fan_mode. Use the explicit-length overload so no null terminator is
     // assumed.
     this->set_custom_fan_mode_(custom_fan.c_str(), custom_fan.size());
+    want_fan_ = current_fan_code_();
     pending_.mask |= M_FAN;
+    start_hold_(hold_fan_, HOLD_MS);
     dirty_ = true;
   }
   if (call.get_swing_mode().has_value()) {
-    this->swing_mode = *call.get_swing_mode();
+    want_swing_ = *call.get_swing_mode();
+    this->swing_mode = want_swing_;
     pending_.mask |= M_SWING;
+    start_hold_(hold_swing_, HOLD_MS);
     dirty_ = true;
   }
 
@@ -518,7 +608,7 @@ void HisenseWings::send_command_frame_() {
   // MODE first (changing mode often resets other things so it should go first)
   if (pending_.mask & M_MODE) {
     uint8_t mode_byte;
-    switch (this->mode) {
+    switch (want_mode_) {
       case climate::CLIMATE_MODE_OFF:        mode_byte = CMD_MODE_OFF;      break;
       case climate::CLIMATE_MODE_FAN_ONLY:   mode_byte = CMD_MODE_FAN_ONLY; break;
       case climate::CLIMATE_MODE_HEAT:       mode_byte = CMD_MODE_HEAT;     break;
@@ -531,39 +621,27 @@ void HisenseWings::send_command_frame_() {
     // power-on nibble (e.g. COOL 0x50 -> 0x5C). A bare mode byte is accepted
     // only while the AC is already running; from OFF it is rejected (single
     // beep, no power-up). Leave OFF itself (0x04) untouched.
-    if (this->mode != climate::CLIMATE_MODE_OFF && mode_from_off_) {
+    if (want_mode_ != climate::CLIMATE_MODE_OFF && mode_from_off_) {
       mode_byte |= CMD_MODE_POWER_ON_NIBBLE;
+      // let the AC wake up before the next command (the remembered setpoint)
+      send_block_until_ = millis() + POWER_ON_SETTLE_MS;
     }
     f[18] = mode_byte;
     mode_from_off_ = false;
     pending_.mask &= ~M_MODE;
   } else if (pending_.mask & M_TEMP) {
-    int t = static_cast<int>(this->target_temperature);
+    int t = static_cast<int>(want_temp_);
     if (t < 16) t = 16;
     if (t > 32) t = 32;
     f[19] = (static_cast<uint8_t>(t) << 1) | 1u;
     pending_.mask &= ~M_TEMP;
   } else if (pending_.mask & M_FAN) {
-    uint8_t fan_byte = CMD_FAN_AUTO;
-    const StringRef cfm = this->get_custom_fan_mode();
-    if (!cfm.empty()) {
-      // Custom in-between speeds.
-      if (cfm == FAN_MLOW_STR)       fan_byte = CMD_FAN_MLOW;
-      else if (cfm == FAN_MHIGH_STR) fan_byte = CMD_FAN_MHIGH;
-    } else if (this->fan_mode.has_value()) {
-      // Built-in speeds.
-      switch (*this->fan_mode) {
-        case climate::CLIMATE_FAN_LOW:    fan_byte = CMD_FAN_LOW;  break;
-        case climate::CLIMATE_FAN_MEDIUM: fan_byte = CMD_FAN_MED;  break;
-        case climate::CLIMATE_FAN_HIGH:   fan_byte = CMD_FAN_HIGH; break;
-        case climate::CLIMATE_FAN_AUTO:
-        default:                          fan_byte = CMD_FAN_AUTO; break;
-      }
-    }
-    f[16] = fan_byte;
+    static const uint8_t FAN_CMD[6] = {CMD_FAN_AUTO, CMD_FAN_LOW, CMD_FAN_MLOW,
+                                       CMD_FAN_MED, CMD_FAN_MHIGH, CMD_FAN_HIGH};
+    f[16] = FAN_CMD[want_fan_ < 6 ? want_fan_ : 0];
     pending_.mask &= ~M_FAN;
   } else if (pending_.mask & M_SWING) {
-    switch (this->swing_mode) {
+    switch (want_swing_) {
       case climate::CLIMATE_SWING_BOTH:       f[32] = CMD_SWING_BOTH;  break;
       case climate::CLIMATE_SWING_VERTICAL:   f[32] = CMD_SWING_VERT;  break;
       case climate::CLIMATE_SWING_HORIZONTAL: f[32] = CMD_SWING_HORIZ; break;
